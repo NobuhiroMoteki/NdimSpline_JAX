@@ -1,10 +1,86 @@
 # Changelog
 
+## v1.1.0
+
+### Added
+- **Non-equidistant grid support** (`ndim_spline_jax/nonuniform.py`):
+  - `compute_coefs_nonuniform(grids, y_data)`: N-dim coefficients for arbitrary
+    strictly-increasing grids, using general cubic B-splines on a clamped knot
+    vector instead of the equidistant cardinal basis
+  - `make_interpolant_nonuniform(grids, c)`: matching interpolant, evaluated
+    with de Boor's recursion (`bsplvb`)
+  - `solve_1d_spline_nonuniform(xi, y_data)`: the underlying 1-D solve
+- `tridiag_solve(lower, diag, upper, rhs)` in `tdma.py`: Thomas algorithm for
+  an arbitrary tridiagonal system (the non-uniform band entries depend on the
+  local grid spacings)
+- `docs/theory_note.tex`: new Section 9 deriving the non-equidistant
+  formulation (clamped knot vector, Cox--de Boor recursion, closed-form
+  collocation entries, natural end conditions)
+- `tests/test_nonuniform.py`: 44 tests — agreement with
+  `scipy.interpolate.CubicSpline(bc_type='natural')`, cross-check against the
+  equidistant path on uniform grids, grid-point reproduction in 1-D to 5-D,
+  C2 continuity, natural boundary conditions, JAX transform compatibility,
+  and input validation
+
+### Fixed
+- Corrected the stated complexity of `compute_coefs` from O(N·M<sup>N+1</sup>) to
+  **O(N·M<sup>N</sup>)** in `README.md`, `tdma.py` and the v1.0.1 entry below.
+  Each of the N passes touches the M<sup>N</sup>-element tensor once and solves
+  M<sup>N-1</sup> tridiagonal systems of size M in O(M) each, so the total is
+  O(N·M<sup>N</sup>). `docs/theory_note.tex` already derived this correctly; only
+  the prose elsewhere was wrong. Measured log-log slope for N=3 is 2.7 (M = 32
+  to 128), consistent with M<sup>3</sup> and not M<sup>4</sup>. This is a
+  documentation fix only — no behaviour changed.
+
+### Notes
+- The equidistant API (`compute_coefs` / `make_interpolant`) is unchanged and
+  remains the faster path when the grid is equidistant.
+- The two coefficient conventions are **not** interchangeable: the equidistant
+  path stores coefficients in the unnormalised cardinal basis (beta = 6B), the
+  non-equidistant path in the normalised B-spline basis. Each coefficient
+  tensor must be used with its own evaluator. The interpolants themselves agree
+  to round-off on an equidistant grid.
+- Requires at least 3 points (n >= 2 intervals) per axis; grids must be
+  strictly increasing. Violations raise `ValueError`.
+- Evaluation outside the grid domain is undefined in both paths: the interval
+  index is clamped, so out-of-domain queries silently extrapolate the boundary
+  cubic and, far outside, decay to 0. Guard the domain in the caller.
+
+- `benchmark_nonuniform.py`: reproduces the comparison below
+
+### Performance (CPU/WSL2, float64, post-warmup)
+
+Reproduce with `python benchmark_nonuniform.py`.
+
+Coefficient computation is O(N·M^N) for both paths with the same constant
+(3D, log-log slope 2.73 equidistant vs 2.69 non-equidistant over M = 32..128).
+
+Per-point evaluation, `vmap`-amortised over 200,000 points:
+
+| N | 4^N | equidistant | non-equidistant | ratio |
+|---|---|---|---|---|
+| 1 | 4 | 6.7 ns | 39.9 ns | 6.0 |
+| 2 | 16 | 59.8 ns | 103.1 ns | 1.7 |
+| 3 | 64 | 187 ns | 313 ns | 1.7 |
+| 4 | 256 | 663 ns | 699 ns | 1.05 |
+| 5 | 1024 | 3163 ns | 3340 ns | 1.06 |
+
+Both scale as O(4^N). The non-equidistant path pays a fixed extra cost per
+axis — de Boor's recursion rather than direct cardinal-basis evaluation, and
+an O(log M) binary search rather than an O(1) division for interval location.
+That overhead dominates at N=1 and is largely amortised by N >= 4. Memory use
+is identical.
+
+Single-point timings of a jitted interpolant are dominated by ~100 us of
+Python dispatch overhead and scatter by more than the difference between the
+two paths; they are reported by the benchmark script but should not be used to
+compare them.
+
 ## v1.0.1
 
 ### Added
 - `ndim_spline_jax` package with JAX-native implementation:
-  - `compute_coefs`: Tensor-product TDMA solver for N-dim coefficient computation — O(N·M<sup>N+1</sup>)
+  - `compute_coefs`: Tensor-product TDMA solver for N-dim coefficient computation — O(N·M<sup>N</sup>)
   - `make_interpolant`: Localized evaluation via `dynamic_slice` — only 4<sup>N</sup> coefficients per query
 - `docs/theory_note.tex` / `docs/theory_note.pdf`: LaTeX technical note with full mathematical derivation
 - `technical_note_theory.md`: Markdown version of the technical note

@@ -12,6 +12,7 @@ The tridiagonal matrix has:
 
 This module provides:
   - tdma_solve: Generic TDMA for the (1, 4, 1) tridiagonal system
+  - tridiag_solve: TDMA for an arbitrary tridiagonal system (non-uniform grids)
   - solve_1d_spline: Full 1D natural cubic spline coefficient solve
   - solve_along_axis: Apply solve_1d_spline along one axis of an N-dim tensor
   - compute_coefs: Compute full N-dim spline coefficient tensor
@@ -72,6 +73,60 @@ def tdma_solve(rhs: jnp.ndarray) -> jnp.ndarray:
     x = jnp.concatenate([x_rev[::-1], jnp.array([x_last])])
 
     return x
+
+
+@jax.jit
+def tridiag_solve(lower: jnp.ndarray, diag: jnp.ndarray,
+                  upper: jnp.ndarray, rhs: jnp.ndarray) -> jnp.ndarray:
+    """Solve a general tridiagonal system A @ x = rhs by the Thomas algorithm.
+
+    Unlike `tdma_solve`, which hardcodes the (1, 4, 1) system of the uniform
+    natural cubic spline, this accepts arbitrary band entries. It is used by
+    the non-uniform grid solver, whose band entries depend on the local
+    grid spacings.
+
+    No pivoting is performed. The systems assembled in `nonuniform.py` are
+    diagonally dominant, so this is stable there.
+
+    Args:
+        lower: Sub-diagonal, shape (m,). lower[0] is ignored.
+        diag: Main diagonal, shape (m,).
+        upper: Super-diagonal, shape (m,). upper[m-1] is ignored.
+        rhs: Right-hand side, shape (m,).
+
+    Returns:
+        Solution vector of shape (m,).
+    """
+    # Forward sweep: cp[i] = upper[i] / (diag[i] - lower[i]*cp[i-1]),
+    #                dp[i] = (rhs[i] - lower[i]*dp[i-1]) / (same denominator)
+    cp_0 = upper[0] / diag[0]
+    dp_0 = rhs[0] / diag[0]
+
+    def forward_step(carry, row):
+        cp_prev, dp_prev = carry
+        a_i, b_i, c_i, d_i = row
+        denom = b_i - a_i * cp_prev
+        cp_i = c_i / denom
+        dp_i = (d_i - a_i * dp_prev) / denom
+        return (cp_i, dp_i), (cp_i, dp_i)
+
+    (_, _), (cp_rest, dp_rest) = lax.scan(
+        forward_step, (cp_0, dp_0), (lower[1:], diag[1:], upper[1:], rhs[1:])
+    )
+
+    cp = jnp.concatenate([jnp.array([cp_0]), cp_rest])
+    dp = jnp.concatenate([jnp.array([dp_0]), dp_rest])
+
+    # Backward substitution: x[m-1] = dp[m-1], x[i] = dp[i] - cp[i]*x[i+1]
+    def backward_step(x_next, dc):
+        dp_i, cp_i = dc
+        x_i = dp_i - cp_i * x_next
+        return x_i, x_i
+
+    x_last = dp[-1]
+    _, x_rev = lax.scan(backward_step, x_last, (dp[:-1][::-1], cp[:-1][::-1]))
+
+    return jnp.concatenate([x_rev[::-1], jnp.array([x_last])])
 
 
 @jax.jit
@@ -164,7 +219,10 @@ def compute_coefs(ndim: int, y_data: jnp.ndarray) -> jnp.ndarray:
     Sequentially applies the 1D spline solve along each axis,
     exploiting the Kronecker product structure of tensor-product splines.
 
-    Complexity: O(N * M^{N+1}) instead of O(M^{3N}).
+    Complexity: each of the N passes touches the whole tensor once and solves
+    M^{N-1} tridiagonal systems of size M in O(M) each, giving O(N * M^N) for
+    M grid points per axis, instead of O(M^{3N}) for a direct dense solve of
+    the full M^N x M^N system.
 
     Args:
         ndim: Number of dimensions (must match y_data.ndim).

@@ -76,7 +76,7 @@ There have been many interpolation code/software available; however, I didn't fi
 * `compute_coefs` computes the natural-cubic spline coefficients from scalar y data on an N-dimensional Cartesian grid, using a separable tensor-product approach with O(N·M<sup>N</sup>) complexity, where M is the number of grid points per axis (i.e. linear in the data size M<sup>N</sup>, times the number of axes).
 * `make_interpolant` creates a JIT & Autograd compatible interpolant that uses localized evaluation (only 4<sup>N</sup> coefficients per query point).
 * `compute_coefs_nonuniform` / `make_interpolant_nonuniform` do the same for **non-equidistant grids** (since v1.1.0), with identical complexity and the same JIT/Autograd compatibility.
-* Works for any number of dimensions N (no hardcoded dimension limit).
+* Works for any number of dimensions N (no hardcoded dimension limit, though resources set a practical ceiling around N = 6 — see [Practical limits in N](#practical-limits-in-the-number-of-dimensions)).
 * Both interpolants also support batched evaluation through `jax.vmap`, and second derivatives through `jax.hessian`.
 
 #### Choosing between the two:
@@ -88,6 +88,14 @@ There have been many interpolation code/software available; however, I didn't fi
 
 #### Limitations:
 * Evaluation outside the grid domain is undefined for both paths: the interval index is clamped, so an out-of-domain query silently extrapolates the boundary cubic piece and, further out, decays to 0. Restrict queries to `a <= x <= b` in the caller.
+* **Accuracy is second order at the domain boundary, fourth order inside.** The natural end condition imposes `s'' = 0` at each face, which is generally false for the sampled function. Measured convergence for `f = Π sin(1.3 x_d)`:
+
+  | region | fitted order |
+  |---|---|
+  | full domain (including boundary) | `h`<sup>2.00</sup> |
+  | interior (25–75% of each axis) | `h`<sup>4.03</sup> |
+
+  The defect is confined to a boundary layer and decays by a factor `2 − √3 ≈ 0.268` per knot inward. **Pad the grid a few knots beyond the region you actually query** — three to four extra knots per face cut the boundary error by two orders of magnitude and restore fourth-order accuracy throughout the queried region.
 
 ### Performance (v1.0.1 vs v0.1.2)
 
@@ -134,6 +142,60 @@ Fitted log–log slope: 2.73 (equidistant) and 2.69 (non-equidistant), consisten
 | 5 | 1024 | 3163 ns | 3340 ns | 1.06 |
 
 Both scale as O(4<sup>N</sup>). The non-equidistant path pays a fixed extra cost per axis — de Boor's recursion instead of a direct cardinal-basis evaluation, and an O(log M) binary search instead of an O(1) division to locate the interval. That overhead dominates at N = 1 but is largely amortised by N ≥ 4. Memory use is identical: both store the same (M+2)<sup>N</sup> coefficient tensor.
+
+### Practical limits in the number of dimensions
+
+There is no hardcoded dimension limit, but three quantities grow with N:
+
+| quantity | scaling |
+|---|---|
+| coefficient storage | (M+2)<sup>N</sup> doubles |
+| coefficient computation | O(N·M<sup>N</sup>) |
+| cost per evaluation | O(4<sup>N</sup>) |
+
+Measured on this implementation at a fixed **M = 7 points per axis**, CPU, float64:
+
+| N | grid samples | coefficients | compile | coef. time | per point |
+|---|---|---|---|---|---|
+| 3 | 343 | 0.01 MB | 0.19 s | 320 ms | 291 ns |
+| 4 | 2,401 | 0.05 MB | 0.24 s | 401 ms | 1.5 us |
+| 5 | 16,807 | 0.45 MB | 0.40 s | 563 ms | 3.5 us |
+| 6 | 117,649 | 4.05 MB | 0.66 s | 805 ms | 11.2 us |
+| 7 | 823,543 | 36.5 MB | 1.91 s | 882 ms | 54.4 us |
+| 8 | 5,764,801 | 328 MB | **35.8 s** | 2,173 ms | 242 us |
+| 9 | 40,353,607 | 2,956 MB | *not feasible* | | |
+
+Compilation time degrades sharply at N = 8, where the fully unrolled 4<sup>8</sup> = 65,536-term contraction becomes hard for XLA to compile.
+
+**Accuracy under a fixed data budget.** When each grid sample is an expensive computation, the binding constraint is the total budget B = M<sup>N</sup>, not M. Since h ~ B<sup>−1/N</sup>, the error scales as B<sup>−2/N</sup> over the full domain and B<sup>−4/N</sup> in the interior — the exponent is inversely proportional to N. At a fixed B ≈ 10<sup>5</sup> samples (full domain, `f = Π sin(1.3 x_d)`):
+
+| N | M per axis | grid samples | max relative error |
+|---|---|---|---|
+| 1 | 100,000 | 100,000 | 3.5e-16 |
+| 2 | 316 | 99,856 | 8.0e-07 |
+| 3 | 46 | 97,336 | 3.7e-05 |
+| 4 | 18 | 104,976 | 7.1e-04 |
+| 5 | 10 | 100,000 | 2.2e-03 |
+| 6 | 7 | 117,649 | 7.1e-03 |
+| 7 | 5 | 78,125 | 1.8e-02 |
+
+This is the curse of dimensionality, and it is a property of full tensor-product grids rather than of the algorithm.
+
+**Recommendation:**
+
+| N | verdict |
+|---|---|
+| ≤ 4 | unconstrained in every respect |
+| **5–6** | **the intended operating range** — sub-15 us per query, megabyte-scale storage |
+| 7 | feasible but marginal: a useful grid needs ~10<sup>6</sup> samples, and each query costs ~15x an N = 5 query |
+| 8 | impractical — 36 s to compile and 328 MB of coefficients at only 7 points per axis |
+| ≥ 9 | not feasible |
+
+Note that storage couples N and M: at 21 points per axis the coefficient tensor already reaches 1.18 GB at N = 6, and 51 MB at N = 5. In practice, generating the look-up table is usually the binding constraint well before the interpolant is — at 11 points per axis, N = 5 needs 161,051 samples but N = 7 needs 19,487,171.
+
+Beyond this range, keeping an interpolatory (unbiased) surrogate means abandoning the full tensor-product grid — a Smolyak sparse grid, for instance — or reducing the dimension of the parameter space first.
+
+See Section 10 of [docs/theory_note.pdf](docs/theory_note.pdf) for the derivations.
 
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>

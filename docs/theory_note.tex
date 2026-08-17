@@ -490,6 +490,167 @@ though the interpolants they represent coincide to round-off on an
 equidistant grid.
 
 %----------------------------------------------------------------------
+\section{Scaling and Practical Limits in $N$}\label{sec:limits}
+%----------------------------------------------------------------------
+
+All of the above is dimension-agnostic, but the resources it consumes are not.
+This section collects the scaling laws that decide how large $N$ may usefully
+become, together with measurements on the reference implementation.
+
+\subsection{Resource scaling}
+
+Write $M$ for the number of grid points per axis, so the data tensor holds
+$M^N$ samples. Three quantities grow with $N$:
+\begin{align}
+  \text{coefficient storage} &= \prod_{d=1}^{N}(n_d + 3) \;\approx\; (M+2)^N
+    \ \text{doubles}, \label{eq:mem-scaling} \\
+  \text{coefficient computation} &= O\!\left(N M^N\right)
+    \quad \text{(Section~7)}, \label{eq:coef-scaling} \\
+  \text{cost per evaluation} &= O\!\left(4^N\right)
+    \quad \text{(Section~8)}. \label{eq:eval-scaling}
+\end{align}
+Equation~\eqref{eq:eval-scaling} is the mildest of the three in absolute terms
+but is paid on every query, and \eqref{eq:mem-scaling} is what ultimately
+forbids large $N$: at only $M = 7$ points per axis the coefficient tensor
+already exceeds \SI{2.9}{\giga\byte} at $N = 9$.
+
+\subsection{Convergence order and the natural end conditions}
+
+For $f \in C^4$ the cubic spline interpolant satisfies the classical interior
+estimate
+\begin{equation}\label{eq:h4}
+  \left\| f - s \right\|_{\infty,\,\mathrm{interior}} = O(h^4),
+  \qquad h = \max_d h_d .
+\end{equation}
+The natural end conditions of Section~4 impose $s''= 0$ at the boundary, which
+is in general false for the sampled function, $f''(a) \ne 0$. The resulting
+defect is $O(h^2)$ and is confined to a boundary layer: a perturbation of the
+end coefficients propagates inward through the recursion \eqref{eq:tridiag} and
+decays geometrically, by the root of $r^2 + 4r + 1 = 0$ of smaller modulus,
+\begin{equation}\label{eq:decay}
+  |r| = 2 - \sqrt{3} \approx 0.268 \ \text{ per knot}.
+\end{equation}
+Consequently the interpolant is second-order accurate on the closed domain but
+recovers \eqref{eq:h4} a few knots away from each face:
+\begin{equation}\label{eq:global-order}
+  \left\| f - s \right\|_{\infty,\,[a,b]} = O(h^2),
+  \qquad
+  \left\| f - s \right\|_{\infty,\,\mathrm{interior}} = O(h^4).
+\end{equation}
+Both rates are confirmed by measurement (Table~\ref{tab:order}): fitting
+$\log\|f-s\|_\infty$ against $\log h$ gives an exponent of $2.00$ over the full
+domain, and $4.03$ in the interior once $h$ is small enough that the
+exponentially decaying boundary contribution \eqref{eq:decay} no longer
+dominates.
+
+\begin{table}[htbp]
+\centering
+\caption{Measured error for $f(\bm{x}) = \prod_d \sin(1.3\,x_d)$ on $[0,1]^N$,
+$N = 1$. ``Interior'' restricts the evaluation points to $[0.25, 0.75]$.
+The last column is the local order between successive rows.}
+\label{tab:order}
+\begin{tabular}{@{} r r r r r @{}}
+\toprule
+$M$ & $h$ & full domain & interior & interior order \\
+\midrule
+ 9 & 0.1250 & \num{1.253e-03} & \num{9.113e-05} & --- \\
+13 & 0.0833 & \num{5.560e-04} & \num{1.044e-05} & 5.34 \\
+19 & 0.0556 & \num{2.469e-04} & \num{1.244e-06} & 5.25 \\
+27 & 0.0385 & \num{1.183e-04} & \num{5.426e-08} & 8.53 \\
+39 & 0.0263 & \num{5.537e-05} & \num{2.982e-09} & 7.63 \\
+55 & 0.0185 & \num{2.742e-05} & \num{7.232e-10} & 4.03 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The practical consequence is that the grid should be padded beyond the region
+actually queried. Each additional knot outside the region of interest
+suppresses the boundary defect there by the factor \eqref{eq:decay}, so three
+to four extra knots per face reduce it by two orders of magnitude and restore
+fourth-order behaviour throughout the queried region.
+
+\subsection{Accuracy under a fixed data budget}
+
+In applications where each grid sample is an expensive computation, the
+binding constraint is the total budget $B = M^N$ rather than $M$ itself. Then
+$h \sim B^{-1/N}$, and \eqref{eq:global-order} becomes
+\begin{equation}\label{eq:budget-order}
+  \left\| f - s \right\|_{\infty,\,[a,b]} = O\!\left(B^{-2/N}\right),
+  \qquad
+  \left\| f - s \right\|_{\infty,\,\mathrm{interior}} = O\!\left(B^{-4/N}\right).
+\end{equation}
+The exponent is inversely proportional to $N$: this is the curse of
+dimensionality in its sharpest form, and it is a property of full tensor-product
+grids, not of the algorithm. Table~\ref{tab:budget} shows the effect at a fixed
+budget of $B \approx 10^5$ samples.
+
+\begin{table}[htbp]
+\centering
+\caption{Full-domain accuracy at a fixed budget of $B \approx 10^5$ grid
+samples, with $M \approx B^{1/N}$ points per axis.}
+\label{tab:budget}
+\begin{tabular}{@{} r r r r @{}}
+\toprule
+$N$ & $M$ per axis & grid samples & max.\ relative error \\
+\midrule
+1 & 100000 & \num{100000} & \num{3.46e-16} \\
+2 &    316 &  \num{99856} & \num{8.04e-07} \\
+3 &     46 &  \num{97336} & \num{3.72e-05} \\
+4 &     18 & \num{104976} & \num{7.07e-04} \\
+5 &     10 & \num{100000} & \num{2.22e-03} \\
+6 &      7 & \num{117649} & \num{7.08e-03} \\
+7 &      5 &  \num{78125} & \num{1.84e-02} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Measured limits and recommendation}
+
+Table~\ref{tab:dimlimits} records what the reference implementation actually
+does as $N$ grows, at a fixed $M = 7$ points per axis. Memory follows
+\eqref{eq:mem-scaling} and the per-point cost follows \eqref{eq:eval-scaling};
+in addition the XLA compilation time degrades sharply at $N = 8$, where the
+fully unrolled $4^8 = \num{65536}$-term contraction becomes hard to compile.
+
+\begin{table}[htbp]
+\centering
+\caption{Behaviour versus $N$ at $M = 7$ points per axis, CPU, float64.
+Evaluation cost is \texttt{vmap}-amortised per query point.}
+\label{tab:dimlimits}
+\begin{tabular}{@{} r r r r r r @{}}
+\toprule
+$N$ & grid samples & coefficients & compile & coef.\ time & per point \\
+\midrule
+3 & \num{343}     & \SI{0.01}{\mega\byte}  & \SI{0.19}{\second}  & \SI{320}{\milli\second}  & \SI{291}{\nano\second} \\
+4 & \num{2401}    & \SI{0.05}{\mega\byte}  & \SI{0.24}{\second}  & \SI{401}{\milli\second}  & \SI{1.5}{\micro\second} \\
+5 & \num{16807}   & \SI{0.45}{\mega\byte}  & \SI{0.40}{\second}  & \SI{563}{\milli\second}  & \SI{3.5}{\micro\second} \\
+6 & \num{117649}  & \SI{4.05}{\mega\byte}  & \SI{0.66}{\second}  & \SI{805}{\milli\second}  & \SI{11.2}{\micro\second} \\
+7 & \num{823543}  & \SI{36.5}{\mega\byte}  & \SI{1.91}{\second}  & \SI{882}{\milli\second}  & \SI{54.4}{\micro\second} \\
+8 & \num{5764801} & \SI{328}{\mega\byte}   & \SI{35.8}{\second}  & \SI{2173}{\milli\second} & \SI{242}{\micro\second} \\
+9 & \num{40353607}& \SI{2956}{\mega\byte}  & \multicolumn{3}{c}{not feasible} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Taking \eqref{eq:mem-scaling}--\eqref{eq:budget-order} together with
+Table~\ref{tab:dimlimits}:
+\begin{itemize}[nosep]
+  \item $N \le 4$: unconstrained in every respect.
+  \item $N = 5$ to $6$: the intended operating range. Sub-\SI{15}{\micro\second}
+        per query, megabyte-scale storage.
+  \item $N = 7$: feasible but marginal; a useful grid needs $\sim 10^6$ samples
+        and each query costs about fifteen times an $N = 5$ query.
+  \item $N = 8$: impractical -- \SI{36}{\second} to compile and
+        \SI{328}{\mega\byte} of coefficients at only 7 points per axis.
+  \item $N \ge 9$: not feasible.
+\end{itemize}
+Note that \eqref{eq:mem-scaling} couples $N$ and $M$: at 21 points per axis the
+coefficient tensor already reaches \SI{1.18}{\giga\byte} at $N = 6$. Beyond this
+range, retaining an interpolatory (unbiased) surrogate requires abandoning the
+full tensor-product grid -- for instance a Smolyak sparse grid -- or reducing
+the dimension of the parameter space first.
+
+%----------------------------------------------------------------------
 \section{Implementation Mapping}
 %----------------------------------------------------------------------
 

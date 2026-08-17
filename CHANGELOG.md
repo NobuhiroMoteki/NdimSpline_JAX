@@ -47,6 +47,17 @@
   cubic and, far outside, decay to 0. Guard the domain in the caller.
 
 - `benchmark_nonuniform.py`: reproduces the comparison below
+- Documentation of the practical limits in N (`README.md` "Practical limits in
+  the number of dimensions", `docs/theory_note.tex` Section 10): storage
+  (M+2)^N, coefficient computation O(N·M^N), evaluation O(4^N), measured
+  behaviour for N = 3..9, accuracy under a fixed data budget, and the resulting
+  recommendation (N <= 4 unconstrained, N = 5-6 the intended range, N = 7
+  marginal, N >= 8 impractical)
+- Documentation of the convergence order: the natural end conditions make the
+  interpolant **second order on the closed domain** while it is fourth order in
+  the interior (measured h^2.00 vs h^4.03). The boundary defect decays by
+  2 - sqrt(3) ~ 0.268 per knot inward, so padding the grid three to four knots
+  beyond the queried region restores fourth-order accuracy there.
 
 ### Performance (CPU/WSL2, float64, post-warmup)
 

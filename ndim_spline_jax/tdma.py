@@ -224,12 +224,18 @@ def compute_coefs(ndim: int, y_data: jnp.ndarray) -> jnp.ndarray:
     M grid points per axis, instead of O(M^{3N}) for a direct dense solve of
     the full M^N x M^N system.
 
+    Multi-output: axes of `y_data` beyond the first `ndim` are output axes.
+    Only the first `ndim` axes are solved, so the result equals solving each
+    output separately and stacking the coefficient tensors.
+
     Args:
-        ndim: Number of dimensions (must match y_data.ndim).
-        y_data: N-dimensional array of data values on the grid.
+        ndim: Number of grid dimensions N (y_data.ndim >= ndim).
+        y_data: Data values on the grid,
+            shape (n_0+1, ..., n_{N-1}+1) or (n_0+1, ..., n_{N-1}+1, *out_shape).
 
     Returns:
-        Coefficient tensor. Each axis of size (n_k + 1) is expanded to (n_k + 3).
+        Coefficient tensor. Each grid axis of size (n_k + 1) is expanded to
+        (n_k + 3); output axes are unchanged.
     """
     c = y_data
     for axis in range(ndim):

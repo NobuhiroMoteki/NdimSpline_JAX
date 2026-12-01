@@ -197,8 +197,9 @@ def _validate_grids(grids, y_data=None):
         checked.append(g_np)
 
     if y_data is not None:
+        # Trailing axes beyond len(grids) are output axes (multi-output data).
         expected = tuple(g.size for g in checked)
-        if tuple(y_data.shape) != expected:
+        if tuple(y_data.shape[:len(checked)]) != expected:
             raise ValueError(
                 f"y_data shape {tuple(y_data.shape)} does not match grid sizes {expected}"
             )
@@ -227,92 +228,156 @@ def compute_coefs_nonuniform(grids, y_data: jnp.ndarray) -> jnp.ndarray:
     size M in O(M) each, so the cost is O(N * M^N) for M points per axis --
     the same as the uniform case, with a comparable constant.
 
+    Multi-output: axes of `y_data` beyond the first N = len(grids) are output
+    axes. They are carried along unchanged, which is the same as solving each
+    output separately and stacking the results.
+
     Args:
         grids: Sequence of N strictly increasing 1-D coordinate arrays,
             grids[d] having shape (n_d + 1,) with n_d >= 2. Spacing may vary
             freely within and between axes.
         y_data: Data values on the grid,
-            shape (n_0 + 1, n_1 + 1, ..., n_{N-1} + 1).
+            shape (n_0 + 1, ..., n_{N-1} + 1) or (n_0 + 1, ..., n_{N-1} + 1, *out_shape).
 
     Returns:
-        Coefficient tensor of shape (n_0 + 3, ..., n_{N-1} + 3).
+        Coefficient tensor of shape (n_0 + 3, ..., n_{N-1} + 3, *out_shape).
 
     Raises:
         ValueError: If a grid is not strictly increasing, is too short, or if
-            y_data does not match the grid shape.
+            the leading axes of y_data do not match the grid sizes.
     """
     y_data = jnp.asarray(y_data, dtype=jnp.float64)
+    if len(grids) > y_data.ndim:
+        raise ValueError(
+            f"len(grids)={len(grids)} exceeds y_data.ndim={y_data.ndim}: "
+            f"y_data shape {tuple(y_data.shape)} does not match grid sizes"
+        )
     grids_np = _validate_grids(grids, y_data)
 
-    if len(grids_np) != y_data.ndim:
-        raise ValueError(
-            f"len(grids)={len(grids_np)} does not match y_data.ndim={y_data.ndim}"
-        )
-
     return _compute_coefs_impl(tuple(jnp.asarray(g) for g in grids_np), y_data)
+
+
+def _check_coef_shape_nonuniform(sizes, c: jnp.ndarray) -> None:
+    """Shape-only check of c against the grid sizes (number of sites per axis)."""
+    ndim = len(sizes)
+    if c.ndim < ndim:
+        raise ValueError(f"c.ndim={c.ndim} is smaller than len(grids)={ndim}")
+    expected = tuple(int(m) + 2 for m in sizes)
+    if tuple(c.shape[:ndim]) != expected:
+        raise ValueError(f"c shape {tuple(c.shape)} does not match expected {expected} "
+                         f"(grid size + 2 per dimension, then optional output axes)")
+
+
+def _interval_nonuniform(sites_d: jnp.ndarray, x_d: jnp.ndarray) -> jnp.ndarray:
+    """Grid interval containing x_d, clamped to [0, n_d - 1] (int64 scalar).
+
+    The clamp makes x_d == xi_n (and any out-of-domain query) use a valid
+    boundary interval.
+    """
+    n_d = sites_d.shape[0] - 1
+    return jnp.clip(
+        jnp.searchsorted(sites_d, x_d, side="right").astype(jnp.int64) - 1,
+        0, n_d - 1,
+    )
+
+
+def _evaluate_nonuniform(sites, knots, c: jnp.ndarray, x: jnp.ndarray) -> jnp.ndarray:
+    """Core evaluation; sites/knots are lists of N 1-D arrays, c (n+3, ..., *out_shape)."""
+    ndim = len(sites)
+    x = jnp.asarray(x, dtype=jnp.float64)
+
+    starts = []
+    basis_list = []
+    for d in range(ndim):
+        k = _interval_nonuniform(sites[d], x[d])
+        starts.append(k)
+        basis_list.append(_basis4(knots[d], k, x[d]))
+
+    out_shape = tuple(c.shape[ndim:])
+    c_local = lax.dynamic_slice(c, tuple(starts) + (0,) * len(out_shape),
+                                (4,) * ndim + out_shape)
+
+    # Contract the 4^N block against the per-axis basis vectors; each tensordot
+    # contracts the leading axis, so the output axes remain.
+    result = c_local
+    for d in range(ndim):
+        result = jnp.tensordot(result, basis_list[d], axes=([0], [0]))
+
+    return result
+
+
+def evaluate_nonuniform(grids, c, x) -> jnp.ndarray:
+    """Evaluate the non-uniform N-dimensional spline at one query point.
+
+    Pure function of all its inputs. Under `jax.jit`, pass `c` (and, if they
+    vary, the grids) as arguments of the jitted function so they stay runtime
+    operands instead of constants embedded in the compiled program.
+
+    Unlike `make_interpolant_nonuniform`, the grids are NOT checked for being
+    strictly increasing here (they may be traced); only shapes are checked.
+    Pass the same grids that were given to `compute_coefs_nonuniform`.
+
+    Evaluation outside the domain is not interpolation: the interval index is
+    clamped, so a query beyond the grid extrapolates the boundary cubic piece.
+
+    Args:
+        grids: Sequence of N strictly increasing 1-D coordinate arrays,
+            grids[d] of shape (n_d + 1,).
+        c: Coefficient tensor from `compute_coefs_nonuniform`,
+            shape (n_0 + 3, ..., n_{N-1} + 3) or (n_0 + 3, ..., n_{N-1} + 3, *out_shape).
+        x: Query point, shape (N,), in the units of the grid coordinates.
+
+    Returns:
+        Interpolated value, shape out_shape (a scalar when c has no output axes).
+
+    Raises:
+        ValueError: If the shape of `c` is inconsistent with the grid sizes.
+    """
+    sites = [jnp.asarray(g, dtype=jnp.float64) for g in grids]
+    c = jnp.asarray(c, dtype=jnp.float64)
+    _check_coef_shape_nonuniform([s.shape[0] for s in sites], c)
+    knots = [_knot_vector(s) for s in sites]
+    return _evaluate_nonuniform(sites, knots, c, x)
 
 
 def make_interpolant_nonuniform(grids, c: jnp.ndarray):
     """Create an N-dimensional spline interpolant on a non-uniform grid.
 
     Returns a pure function s(x) taking a query point of shape (N,) and
-    returning the interpolated scalar. Compatible with jax.jit, jax.grad,
-    jax.value_and_grad, jax.hessian and jax.vmap.
+    returning the interpolated value, shape out_shape (a scalar when `c` has
+    no output axes). Compatible with jax.jit, jax.grad (scalar output),
+    jax.jacfwd, jax.value_and_grad, jax.hessian and jax.vmap.
 
-    Only 4^N coefficients are extracted per query via `dynamic_slice`.
+    Only 4^N coefficients (times the output axes) are extracted per query via
+    `dynamic_slice`.
 
     Evaluation outside the domain is not defined: the interval index is
     clamped to [0, n_d - 1], so a query beyond the grid silently extrapolates
     the boundary cubic piece. Guard the domain in the caller.
 
+    The closure holds `c` as a constant. For a large table used inside
+    `jax.jit`, prefer `evaluate_nonuniform` with `c` passed as an argument.
+
     Args:
         grids: Sequence of N strictly increasing 1-D coordinate arrays,
             the same ones passed to `compute_coefs_nonuniform`.
         c: Coefficient tensor from `compute_coefs_nonuniform`,
-            shape (n_0 + 3, ..., n_{N-1} + 3).
+            shape (n_0 + 3, ..., n_{N-1} + 3) or (n_0 + 3, ..., n_{N-1} + 3, *out_shape).
 
     Returns:
-        A function s(x) -> scalar.
+        A function s(x).
 
     Raises:
         ValueError: If a grid is invalid or its size is inconsistent with `c`.
     """
     grids_np = _validate_grids(grids)
     c = jnp.asarray(c, dtype=jnp.float64)
-    ndim = len(grids_np)
-
-    if c.ndim != ndim:
-        raise ValueError(f"c.ndim={c.ndim} does not match len(grids)={ndim}")
-    expected = tuple(g.size + 2 for g in grids_np)
-    if tuple(c.shape) != expected:
-        raise ValueError(f"c shape {tuple(c.shape)} does not match expected {expected}")
+    _check_coef_shape_nonuniform([g.size for g in grids_np], c)
 
     sites = [jnp.asarray(g) for g in grids_np]
     knots = [_knot_vector(s) for s in sites]
-    n_intervals = [g.size - 1 for g in grids_np]
 
     def s(x):
-        x = jnp.asarray(x, dtype=jnp.float64)
-
-        starts = []
-        basis_list = []
-        for d in range(ndim):
-            # Grid interval containing x[d], clamped so that x[d] == xi_n
-            # (and any out-of-domain query) still yields a valid interval.
-            k = jnp.clip(
-                jnp.searchsorted(sites[d], x[d], side="right").astype(jnp.int64) - 1,
-                0, n_intervals[d] - 1,
-            )
-            starts.append(k)
-            basis_list.append(_basis4(knots[d], k, x[d]))
-
-        c_local = lax.dynamic_slice(c, tuple(starts), tuple([4] * ndim))
-
-        # Contract the 4^N block against the per-axis basis vectors
-        result = c_local
-        for d in range(ndim):
-            result = jnp.tensordot(result, basis_list[d], axes=([0], [0]))
-
-        return result
+        return _evaluate_nonuniform(sites, knots, c, x)
 
     return s

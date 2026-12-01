@@ -17,7 +17,7 @@
 \title{Technical Note: Mathematical Theory and Computational Implementation\\
 of $N$-dimensional Cubic Spline Interpolation}
 \author{N.\ Moteki}
-\date{Last updated: 2026-08-17\\Corresponds to \texttt{NdimSpline\_JAX} v1.1.0}
+\date{Last updated: 2026-12-01\\Corresponds to \texttt{NdimSpline\_JAX} v1.2.0}
 
 \begin{document}
 \maketitle
@@ -33,7 +33,10 @@ Sections~1--8 treat the equidistant case, for which the cardinal B-spline
 basis admits particularly simple closed forms. Section~9 removes the
 equidistance requirement by replacing the cardinal basis with general
 cubic B-splines on a clamped knot vector, while preserving the tensor-product
-factorization and the $4^N$ locality of evaluation.
+factorization and the $4^N$ locality of evaluation. Section~10 collects the
+scaling laws and practical limits in $N$. Section~11 treats repeated evaluation:
+several outputs on one grid, the coefficient tensor as a runtime operand, and
+the pre-contraction of axes that are evaluated only at fixed points.
 \end{abstract}
 
 \tableofcontents
@@ -651,6 +654,138 @@ full tensor-product grid -- for instance a Smolyak sparse grid -- or reducing
 the dimension of the parameter space first.
 
 %----------------------------------------------------------------------
+\section{Multi-output Evaluation and Pre-contraction of Fixed Axes}\label{sec:contract}
+%----------------------------------------------------------------------
+
+This section describes three additions of v1.2.0. They do not change the
+interpolant. They change how often its parts are recomputed when the spline is
+evaluated many times, for example as the forward model of a Hamiltonian Monte
+Carlo sampler. The formulas hold for the equidistant basis of Sections~2--8 and
+for the non-equidistant basis of Section~\ref{sec:nonuniform} alike. Only the
+basis functions $B^{(d)}_{i}$ differ.
+
+\subsection{Several outputs on one grid}\label{sec:multi-output}
+
+Let $O$ data tensors $\mathcal{Y}_{\cdot\,o}$, $o = 1, \ldots, O$, share one
+grid. The coefficient computation of Section~7 acts on each grid axis
+separately and is linear. An extra output index therefore passes through it
+unchanged. Stacking the data along a trailing axis gives the coefficient
+tensor $\mathcal{C}_{i_1 \cdots i_N o}$ of all outputs at once. The
+interpolant becomes
+\begin{equation}\label{eq:multi-output}
+  s_o(\bm{x})
+  = \sum_{j_1=0}^{3} \cdots \sum_{j_N=0}^{3}
+    \mathcal{C}_{k_1+j_1, \ldots, k_N+j_N, o}
+    \prod_{d=1}^{N} \phi^{(d)}_{j_d},
+  \qquad o = 1, \ldots, O .
+\end{equation}
+The interval indices $k_d$ of \eqref{eq:interval} and the basis values
+$\phi^{(d)}_{j}$ of \eqref{eq:local-basis} do not depend on $o$. They are
+computed once per query, and one \texttt{dynamic\_slice} extracts the block of
+$4^N O$ coefficients. Evaluating $O$ separate interpolants repeats the interval
+search, the basis evaluation and the gather $O$ times.
+
+\subsection{Coefficients as a runtime operand}
+
+A closure over $\mathcal{C}$ makes the tensor a constant of every program that
+JAX compiles from it. The constant is then copied into the compiled program.
+For a table of a few hundred megabytes this dominates compilation time and adds
+a second copy to device memory. The function \texttt{evaluate(a, b, n, c, x)}
+(and \texttt{evaluate\_nonuniform}) takes $\mathcal{C}$ as an argument instead.
+When the caller passes $\mathcal{C}$ as an argument of the jitted function, the
+tensor stays an input of the compiled program. The arithmetic is the same as in
+Section~8.
+
+\subsection{Pre-contraction of axes evaluated at fixed points}
+
+Split the axes into a fixed set $F$ and a free set $R$ with
+$F \cup R = \{1, \ldots, N\}$ and $R \neq \emptyset$. Suppose the axes in $F$
+are only ever evaluated at $P$ fixed points
+$\bm{x}_F^{(p)}$, $p = 1, \ldots, P$, while the coordinates $\bm{x}_R$ vary
+from query to query. Quadrature nodes in shape and orientation are a typical
+case. Because \eqref{eq:tensor-spline} is linear in $\mathcal{C}$, the sums over
+the fixed axes can be done once:
+\begin{equation}\label{eq:precontract}
+  \mathcal{T}_{\bm{i}_R\, p\, o}
+  = \sum_{\bm{i}_F}
+    \mathcal{C}_{\bm{i}_R \bm{i}_F o}
+    \prod_{d \in F} B^{(d)}_{i_d}\!\bigl(x_d^{(p)}\bigr) .
+\end{equation}
+Then, for every query,
+\begin{equation}\label{eq:precontract-eval}
+  s_o\bigl(\bm{x}_R, \bm{x}_F^{(p)}\bigr)
+  = \sum_{\bm{i}_R} \mathcal{T}_{\bm{i}_R\, p\, o}
+    \prod_{d \in R} B^{(d)}_{i_d}(x_d) .
+\end{equation}
+Equation~\eqref{eq:precontract-eval} is the multi-output interpolant
+\eqref{eq:multi-output} over the free axes, with the pair $(p, o)$ as the
+output index. It is evaluated with the same code. Only the summation order
+differs from the direct evaluation, so the two agree to round-off.
+
+By the local support of the basis, the sum in \eqref{eq:precontract} has
+$4^{|F|}$ non-zero terms for each $\bm{i}_R$ and $p$. The costs are
+\begin{align}
+  \text{construction (once)} &= O\Bigl(P \, 4^{|F|} \, O
+      \prod_{d \in R} (n_d + 3)\Bigr), \label{eq:precontract-build} \\
+  \text{storage} &= P \, O \prod_{d \in R} (n_d + 3), \label{eq:precontract-mem} \\
+  \text{cost per query of all $P$ points} &= O\bigl(4^{|R|} \, P \, O\bigr),
+      \label{eq:precontract-query}
+\end{align}
+against $O(4^N P\, O)$ for $P$ direct evaluations. The gain is a factor of
+$4^{|F|}$ in arithmetic. The gather also shrinks from $P$ blocks of $4^N$
+entries to one block of $4^{|R|} P\, O$ contiguous entries.
+
+Derivatives along a fixed axis $e \in F$ follow by replacing the basis of that
+axis with its derivative:
+\begin{equation}\label{eq:precontract-deriv}
+  \mathcal{T}^{(e)}_{\bm{i}_R\, p\, o}
+  = \sum_{\bm{i}_F}
+    \mathcal{C}_{\bm{i}_R \bm{i}_F o}
+    \, \dv{B^{(e)}_{i_e}}{x_e}\!\bigl(x_e^{(p)}\bigr)
+    \prod_{d \in F \setminus \{e\}} B^{(d)}_{i_d}\!\bigl(x_d^{(p)}\bigr) ,
+\end{equation}
+so that evaluating $\mathcal{T}^{(e)}$ with \eqref{eq:precontract-eval} gives
+$\partial s_o / \partial x_e$ at $\bigl(\bm{x}_R, \bm{x}_F^{(p)}\bigr)$.
+Derivatives along the free axes follow from automatic differentiation of
+\eqref{eq:precontract-eval}. The implementation obtains the basis derivative by
+differentiating the basis with the interval index held fixed. This is the same
+derivative that automatic differentiation of the direct evaluation uses.
+Points outside the domain on a fixed axis are treated as in the direct
+evaluation (clamped interval index).
+
+\paragraph{Measured effect.}
+Table~\ref{tab:contract} shows a workload with the shape of a particle-property
+retrieval. A five-dimensional table of shape $50 \times 15 \times 16 \times 13
+\times 21$ with $O = 4$ outputs is evaluated for three tables per gradient. Each
+gradient needs the values at $96 \times 1155$ points and the values and the full
+Jacobian at $10 \times 1155$ points. The first axis (size) and the second axis
+(refractive index) vary with the parameters. The last three axes (shape and two
+orientation angles) are evaluated at the same $1155$ points every time. All
+three variants give the same loss to eleven significant digits.
+
+\begin{table}[htbp]
+  \centering
+  \caption{One value-and-gradient evaluation of the workload described in the
+  text on an NVIDIA RTX A6000 (float64, JAX 0.10.2), after compilation.
+  Pre-contraction of the three fixed axes takes \SI{3.3}{\second} on this GPU
+  in all. Each of the three tables gives one value table and three derivative
+  tables, twelve in total (\SI{392}{\mega\byte}). One contraction of a
+  \SI{176}{\mega\byte} table takes \SI{0.67}{\second} on a laptop CPU.}
+  \label{tab:contract}
+  \begin{tabular}{@{} l r r @{}}
+    \toprule
+    Variant & time per gradient & compilation \\
+    \midrule
+    Four scalar interpolants per table (closures) & \SI{144}{\milli\second} & \SI{38}{\second} \\
+    One multi-output tensor, \texttt{evaluate} with $\mathcal{C}$ as operand
+      & \SI{122}{\milli\second} & \SI{10}{\second} \\
+    \texttt{contract\_axes} over the three fixed axes, then \texttt{evaluate}
+      & \SI{5.9}{\milli\second} & \SI{6.7}{\second} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+%----------------------------------------------------------------------
 \section{Implementation Mapping}
 %----------------------------------------------------------------------
 
@@ -705,8 +840,17 @@ Sequential axis solve, \eqref{eq:iter-init}--\eqref{eq:iter-final}
   & \texttt{compute\_coefs\_nonuniform(\ldots)}
   & \texttt{nonuniform.py} \\
 Interval location, \eqref{eq:nu-interval}
-  & \texttt{make\_interpolant\_nonuniform(\ldots)}
+  & \texttt{\_interval\_nonuniform(sites, x)}
   & \texttt{nonuniform.py} \\
+\midrule
+\multicolumn{3}{@{}l}{\emph{Multi-output and pre-contraction} (Section~\ref{sec:contract})} \\
+\midrule
+Multi-output evaluation, \eqref{eq:multi-output}
+  & \texttt{evaluate}, \texttt{make\_interpolant} (and \texttt{*\_nonuniform})
+  & \texttt{interpolant.py}, \texttt{nonuniform.py} \\
+Pre-contraction, \eqref{eq:precontract}, \eqref{eq:precontract-deriv}
+  & \texttt{contract\_axes}, \texttt{contract\_axes\_nonuniform}
+  & \texttt{contract.py} \\
 \bottomrule
 \end{longtable}
 

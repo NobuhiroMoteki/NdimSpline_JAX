@@ -379,9 +379,14 @@ class TestValidation:
             compute_coefs_nonuniform([xi], jnp.array(np.zeros(5)))
 
     def test_ndim_mismatch(self):
+        # Since v1.2.0 trailing axes beyond len(grids) are output axes, so
+        # y_data of shape (5, 6, 4) on these grids is valid (4 outputs). Still
+        # invalid: fewer axes than grids, or leading axes of the wrong size.
         grids = [np.linspace(0, 1, 5), np.linspace(0, 1, 6)]
         with pytest.raises(ValueError, match="does not match grid sizes"):
-            compute_coefs_nonuniform(grids, jnp.array(np.zeros((5, 6, 4))))
+            compute_coefs_nonuniform(grids, jnp.array(np.zeros(5)))
+        with pytest.raises(ValueError, match="does not match grid sizes"):
+            compute_coefs_nonuniform(grids, jnp.array(np.zeros((6, 5, 4))))
 
     def test_coef_shape_mismatch(self):
         grids = [np.linspace(0, 1, 5), np.linspace(0, 1, 6)]

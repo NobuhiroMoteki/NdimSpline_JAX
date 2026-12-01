@@ -1,8 +1,67 @@
 # Changelog
 
-## Unreleased
+## v1.2.0
+
+Faster repeated evaluation, aimed at the spline as the forward model of a
+sampler such as NumPyro NUTS. The interpolant itself is unchanged: values,
+gradients and Hessians of existing calls are bit-identical to the `where`
+change below (checked on a laptop CPU, uniform and non-uniform paths, inside
+and outside the domain). The `where` change itself agrees with v1.1.0 to
+round-off.
+
+### Added
+- **Multi-output coefficients and interpolants.** Axes of the data beyond the
+  N grid axes are output axes. `compute_coefs(ndim, y)` already solved only the
+  first `ndim` axes; this is now documented and tested (bit-identical to
+  solving each output separately and stacking). `compute_coefs_nonuniform`
+  accepts them too. `make_interpolant`, `make_interpolant_nonuniform` and the
+  new `evaluate*` functions return an array of shape `out_shape`, computed
+  with one interval search, one basis evaluation and one gather for all
+  outputs. Use `jax.jacfwd` for derivatives of a vector output.
+- **`evaluate(a, b, n, c, x)` and `evaluate_nonuniform(grids, c, x)`**: pure
+  functions of the coefficient tensor. Passed as an argument of a jitted
+  function, `c` stays a runtime operand instead of a constant compiled into
+  the program. `make_interpolant*` are now thin closures over the same code
+  (the closure still holds a free variable named `c`).
+- **`contract_axes(a, b, n, c, axes, points, deriv=None)` and
+  `contract_axes_nonuniform(grids, c, axes, points, deriv=None)`**: sum out,
+  once, the axes that are only evaluated at P fixed points. The result is a
+  multi-output coefficient tensor over the free axes with P as an output
+  axis, so `evaluate(*contract_axes(...), x_free)` gives the spline at all P
+  points to round-off. `deriv` (0 or 1 per fixed axis) gives the derivative
+  along a fixed axis. Derivation in `docs/theory_note.tex` Section 11.
+- Measured on a workload shaped like a particle-property retrieval (5-D table
+  50 x 15 x 16 x 13 x 21, 4 outputs, three tables, values at 96 x 1155 points
+  and values plus Jacobian at 10 x 1155 points per gradient; RTX A6000,
+  float64): 144 ms per gradient with four scalar closures per table, 122 ms
+  with one multi-output tensor passed to `evaluate`, 5.9 ms with the three
+  fixed axes contracted. Compilation 38 s, 10 s and 6.7 s. Contracting a
+  176 MB table takes 0.67 s on a laptop CPU.
+- Shape checks: `make_interpolant` and `evaluate` raise `ValueError` when the
+  leading shape of `c` does not match `n + 3` (only when `n` is concrete, so
+  calls inside a trace keep working).
+- `tests/test_multi_output_contract.py`: 28 tests (multi-output against
+  stacked scalars, grid-point reproduction, bit-identity of `evaluate*` with
+  the closures, coefficients not embedded when passed as an argument, the
+  call patterns used by consumers, contraction on grid nodes, at the upper
+  bound and off-node, derivatives against `jacfwd` and finite differences,
+  validation).
+- `docs/theory_note.tex` Section 11 (multi-output evaluation, coefficients as
+  operand, pre-contraction with its cost and derivative formulas, measured
+  effect).
+- `tests/test_interpolant.py::TestBranchFreeBasis`: no `cond` in the jaxpr,
+  agreement with an independent NumPy reference inside and up to four cells
+  outside the domain, finite gradients outside the domain.
 
 ### Changed
+- **API change (non-equidistant path):** `compute_coefs_nonuniform` no longer
+  rejects data with more axes than grids; the extra trailing axes are output
+  axes. Data with fewer axes than grids, or leading axes of the wrong size,
+  still raise `ValueError`. `tests/test_nonuniform.py::test_ndim_mismatch` was
+  changed accordingly. A forgotten grid now yields a vector-valued
+  interpolant, which `jax.grad` rejects.
+- `make_interpolant_nonuniform` accepts coefficient tensors with trailing
+  output axes; its shape check compares only the grid axes.
 - `make_interpolant` (equidistant path): the cardinal basis in
   `interpolant._basis_fn` now selects its two polynomial pieces with
   `jnp.where` instead of `lax.cond`. An unbatched `lax.cond` compiles to a
@@ -10,16 +69,13 @@
   which blocked XLA fusion. Single-point `value_and_grad` inside a jitted
   loop dropped from 32 to 1.5 us (N=3) and from 57 to 7.3 us (N=5) on CPU.
   In a NumPyro NUTS run with a 5-D, 4-output table the time per gradient
-  fell from 21.7 to 11.7 us on CPU. Batched (`vmap`) evaluation changes
+  fell from 21.6 to 13.5 us on CPU (re-measured with the library itself; the
+  21.7 -> 11.7 us quoted in commit a38d5cd came from a prototype of the basis
+  without the heaviside factor). Batched (`vmap`) evaluation changes
   little, because `vmap` already turned the `cond` into a select.
 - Results are unchanged to round-off, also outside the domain (values,
   gradients and Hessians agree to <= 1e-15 relative; jitted batched values
   are bit-identical). The out-of-domain decay to zero is kept.
-
-### Added
-- `tests/test_interpolant.py::TestBranchFreeBasis`: no `cond` in the jaxpr,
-  agreement with an independent NumPy reference inside and up to four cells
-  outside the domain, finite gradients outside the domain.
 
 ## v1.1.0
 

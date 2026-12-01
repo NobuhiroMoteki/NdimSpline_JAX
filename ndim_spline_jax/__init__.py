@@ -19,9 +19,23 @@ Either interpolant supports:
     val, grad_val = jax.value_and_grad(s)(x)  # both
     vals = jax.vmap(s)(x_batch)               # batched over query points
 
+Multi-output: data with trailing axes beyond the N grid axes,
+y_data.shape = (n_0+1, ..., n_{N-1}+1, *out_shape), gives coefficients of
+shape (n_0+3, ..., n_{N-1}+3, *out_shape), and the interpolant returns an array
+of shape out_shape (use jax.jacfwd for its derivatives).
+
+Coefficients as a runtime operand (no constant embedded in the compiled program):
+    val = evaluate(a, b, n, c, x)             # equidistant
+    val = evaluate_nonuniform(grids, c, x)    # non-equidistant
+
+Axes evaluated only at fixed points (e.g. quadrature nodes) can be summed once:
+    a_r, b_r, n_r, c_r = contract_axes(a, b, n, c, axes, points)
+    vals = evaluate(a_r, b_r, n_r, c_r, x_free)   # shape (P, *out_shape)
+
 The two coefficient conventions are distinct: coefficients from
-`compute_coefs` must be used with `make_interpolant`, and those from
-`compute_coefs_nonuniform` with `make_interpolant_nonuniform`.
+`compute_coefs` must be used with `make_interpolant` / `evaluate` /
+`contract_axes`, and those from `compute_coefs_nonuniform` with the
+`*_nonuniform` functions.
 """
 
 from ndim_spline_jax.tdma import (
@@ -30,20 +44,26 @@ from ndim_spline_jax.tdma import (
     tdma_solve,
     tridiag_solve,
 )
-from ndim_spline_jax.interpolant import make_interpolant
+from ndim_spline_jax.interpolant import evaluate, make_interpolant
 from ndim_spline_jax.nonuniform import (
     compute_coefs_nonuniform,
+    evaluate_nonuniform,
     make_interpolant_nonuniform,
     solve_1d_spline_nonuniform,
 )
+from ndim_spline_jax.contract import contract_axes, contract_axes_nonuniform
 
 __all__ = [
     "compute_coefs",
     "make_interpolant",
+    "evaluate",
+    "contract_axes",
     "solve_1d_spline",
     "tdma_solve",
     "tridiag_solve",
     "compute_coefs_nonuniform",
     "make_interpolant_nonuniform",
+    "evaluate_nonuniform",
+    "contract_axes_nonuniform",
     "solve_1d_spline_nonuniform",
 ]

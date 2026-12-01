@@ -30,7 +30,7 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/NobuhiroMoteki/NdimSpline_JAX)](https://github.com/NobuhiroMoteki/NdimSpline_JAX/releases/latest)
 
-v1.1.0 &nbsp;&middot;&nbsp; Last updated: 2026-08-17
+v1.2.0 &nbsp;&middot;&nbsp; Last updated: 2026-12-01
 
 <br />
 <br />
@@ -78,6 +78,9 @@ There have been many interpolation code/software available; however, I didn't fi
 * `compute_coefs_nonuniform` / `make_interpolant_nonuniform` do the same for **non-equidistant grids** (since v1.1.0), with identical complexity and the same JIT/Autograd compatibility.
 * Works for any number of dimensions N (no hardcoded dimension limit, though resources set a practical ceiling around N = 6 — see [Practical limits in N](#practical-limits-in-the-number-of-dimensions)).
 * Both interpolants also support batched evaluation through `jax.vmap`, and second derivatives through `jax.hessian`.
+* **Multi-output** (since v1.2.0): data with trailing axes beyond the N grid axes give one coefficient tensor for all outputs, and the interpolant returns all of them from one interval search and one gather.
+* `evaluate` / `evaluate_nonuniform` (since v1.2.0) take the coefficient tensor as an argument, so inside `jax.jit` it stays a runtime operand instead of a constant compiled into the program.
+* `contract_axes` / `contract_axes_nonuniform` (since v1.2.0) sum out, once, the axes that are only ever evaluated at fixed points (e.g. quadrature nodes). Each later query then costs 4<sup>N−|fixed|</sup> instead of 4<sup>N</sup> per point. See [Repeated evaluation](#repeated-evaluation-nuts-forward-models-v120).
 
 #### Choosing between the two:
 * If every axis is equidistant, either pair works; `compute_coefs` / `make_interpolant` is the simpler API since it only needs `(a, b, n)`.
@@ -142,6 +145,24 @@ Fitted log–log slope: 2.73 (equidistant) and 2.69 (non-equidistant), consisten
 | 5 | 1024 | 3163 ns | 3340 ns | 1.06 |
 
 Both scale as O(4<sup>N</sup>). The non-equidistant path pays a fixed extra cost per axis — de Boor's recursion instead of a direct cardinal-basis evaluation, and an O(log M) binary search instead of an O(1) division to locate the interval. That overhead dominates at N = 1 but is largely amortised by N ≥ 4. Memory use is identical: both store the same (M+2)<sup>N</sup> coefficient tensor.
+
+### Repeated evaluation: NUTS forward models (v1.2.0)
+
+When the spline is the forward model of a sampler such as NumPyro's NUTS, it is evaluated thousands of times with the same table. Three things then matter more than the cost of a single evaluation.
+
+* **Unbatched single-point calls.** Since v1.2.0 the equidistant basis selects its pieces with `jnp.where` instead of `lax.cond`. A single-point `value_and_grad` inside a jitted loop went from 32 to 1.5 µs (N = 3) and from 57 to about 7 µs (N = 5) on a laptop CPU. In a NumPyro NUTS run with a 5-D table and 4 outputs, the time per gradient fell from 21.6 to 13.5 µs on CPU. Batched (`vmap`) evaluation was already free of the conditional. For such small single-point models the CPU is faster than the GPU (kernel launch latency).
+* **Large tables inside `jax.jit`.** A closure from `make_interpolant` compiles the coefficient tensor into the program as a constant. For a 313 MB tensor this took 3.2 s of compilation and 626 MB of program text on a laptop CPU, against 0.64 s and 0.14 MB with `evaluate(a, b, n, c, x)` and `c` passed as an argument.
+* **Axes evaluated only at fixed nodes.** `contract_axes` turns them into an output axis of a smaller spline.
+
+Measured on a workload shaped like a particle-property retrieval. A 5-D table of shape 50 × 15 × 16 × 13 × 21 with 4 outputs is evaluated for three tables per gradient: values at 96 × 1155 points, and values plus the full Jacobian at 10 × 1155 points. Two axes vary with the parameters. Three axes (shape, two orientation angles) are evaluated at the same 1155 nodes every time. Value and gradient on an NVIDIA RTX A6000, float64, after compilation:
+
+| Variant | time per gradient | compilation |
+|---|---|---|
+| four scalar interpolants per table (closures) | 144 ms | 38 s |
+| one multi-output tensor, `evaluate` with `c` as operand | 122 ms | 10 s |
+| `contract_axes` over the three fixed axes, then `evaluate` | **5.9 ms** | 6.7 s |
+
+All three give the same loss to eleven significant digits. Building the contracted tables took 3.3 s on that GPU in all: for each of the three tables one value table and three derivative tables, twelve in total (392 MB). One contraction of a 176 MB table took 0.67 s on a laptop CPU. The derivation is in Section 11 of the [technical note](docs/theory_note.pdf).
 
 ### Practical limits in the number of dimensions
 
@@ -301,12 +322,54 @@ print(jit(s)(x))         # JIT-compiled
 
 The result matches `scipy.interpolate.CubicSpline(..., bc_type="natural")` to machine precision in 1-D, and reduces to the equidistant implementation when the grids happen to be uniform.
 
+### Usage (multi-output, coefficients as operand, fixed axes)
+
+```py
+import numpy as np
+import jax
+import jax.numpy as jnp
+from ndim_spline_jax import compute_coefs, evaluate, contract_axes
+
+# 4-D grid (size, refractive index, shape, orientation) with 2 outputs per node
+a = [0.0, 1.3, -1.0, 0.0]
+b = [1.0, 1.7,  1.0, 1.0]
+n = [20, 8, 10, 12]
+grids = [np.linspace(a[d], b[d], n[d] + 1) for d in range(4)]
+mesh = np.meshgrid(*grids, indexing="ij")
+y_data = np.stack([np.sin(mesh[0] + mesh[2]) * mesh[1],
+                   np.cos(mesh[0] * mesh[3]) + mesh[1]], axis=-1)   # shape: (21, 9, 11, 13, 2)
+
+# 1. Multi-output: trailing axes of y_data are carried through
+c = compute_coefs(4, jnp.asarray(y_data))         # shape: (23, 11, 13, 15, 2)
+
+# 2. Coefficients as a runtime operand: pass c into the jitted function
+f = jax.jit(lambda x, c: evaluate(a, b, n, c, x))
+x = jnp.array([0.4, 1.5, 0.2, 0.7])
+print(f(x, c))                                    # shape: (2,)
+print(jax.jacfwd(f)(x, c))                        # shape: (2, 4)
+
+# 3. Axes 2 and 3 are only ever evaluated at fixed quadrature nodes
+nodes = np.stack(np.meshgrid(np.linspace(-0.9, 0.9, 7), np.linspace(0.05, 0.95, 5),
+                             indexing="ij"), axis=-1).reshape(-1, 2)   # shape: (35, 2)
+a_r, b_r, n_r, c_r = contract_axes(a, b, n, c, axes=(2, 3), points=nodes)
+_, _, _, c_r_d2 = contract_axes(a, b, n, c, axes=(2, 3), points=nodes, deriv=(1, 0))
+
+g = jax.jit(lambda xr, c_r: evaluate(a_r, b_r, n_r, c_r, xr))
+xr = jnp.array([0.4, 1.5])                        # free coordinates (size, index)
+vals = g(xr, c_r)                                 # shape: (35, 2) = s at all 35 nodes
+dvals = g(xr, c_r_d2)                             # shape: (35, 2) = ds/dx_2 at the nodes
+print(vals.shape, dvals.shape)
+# vals[p] equals evaluate(a, b, n, c, x) at x = (xr, nodes[p]) to round-off
+```
+
+The non-equidistant path works the same way: `compute_coefs_nonuniform(grids, y_data)` accepts trailing output axes, `evaluate_nonuniform(grids, c, x)` takes `c` as an argument, and `contract_axes_nonuniform(grids, c, axes, points, deriv)` returns `(grids_r, c_r)`.
+
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
 
 ## Technical Note
 
-For a detailed description of the mathematical theory (B-spline formulation, tridiagonal system, Kronecker factorization, localized evaluation) and the mapping to the implementation, see **[docs/theory_note.pdf](docs/theory_note.pdf)** (source: [docs/theory_note.tex](docs/theory_note.tex)). Section 9 derives the non-equidistant extension: clamped knot vector, Cox–de Boor recursion, closed-form collocation entries, and the natural end conditions.
+For a detailed description of the mathematical theory (B-spline formulation, tridiagonal system, Kronecker factorization, localized evaluation) and the mapping to the implementation, see **[docs/theory_note.pdf](docs/theory_note.pdf)** (source: [docs/theory_note.tex](docs/theory_note.tex)). Section 9 derives the non-equidistant extension: clamped knot vector, Cox–de Boor recursion, closed-form collocation entries, and the natural end conditions. Section 11 covers multi-output evaluation and the pre-contraction of fixed axes.
 
 
 ## Supplemental materials

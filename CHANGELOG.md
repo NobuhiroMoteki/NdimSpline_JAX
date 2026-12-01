@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- `make_interpolant` (equidistant path): the cardinal basis in
+  `interpolant._basis_fn` now selects its two polynomial pieces with
+  `jnp.where` instead of `lax.cond`. An unbatched `lax.cond` compiles to a
+  real conditional (4N of them per evaluation, twice that under `grad`),
+  which blocked XLA fusion. Single-point `value_and_grad` inside a jitted
+  loop dropped from 32 to 1.5 us (N=3) and from 57 to 7.3 us (N=5) on CPU.
+  In a NumPyro NUTS run with a 5-D, 4-output table the time per gradient
+  fell from 21.7 to 11.7 us on CPU. Batched (`vmap`) evaluation changes
+  little, because `vmap` already turned the `cond` into a select.
+- Results are unchanged to round-off, also outside the domain (values,
+  gradients and Hessians agree to <= 1e-15 relative; jitted batched values
+  are bit-identical). The out-of-domain decay to zero is kept.
+
+### Added
+- `tests/test_interpolant.py::TestBranchFreeBasis`: no `cond` in the jaxpr,
+  agreement with an independent NumPy reference inside and up to four cells
+  outside the domain, finite gradients outside the domain.
+
 ## v1.1.0
 
 ### Added

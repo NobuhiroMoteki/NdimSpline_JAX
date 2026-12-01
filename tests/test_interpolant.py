@@ -238,3 +238,63 @@ class TestBoundary:
         x = jnp.array([np.pi, np.pi])
         val = float(s(x))
         npt.assert_allclose(val, y[-1, -1], atol=1e-10)
+
+
+def _cardinal_reference(c, a, h, n, x):
+    """Independent NumPy evaluation of the localized cardinal-basis interpolant.
+
+    Mirrors the definition in interpolant.py: clamped interval index, four
+    coefficients per axis, beta(t) = 4 - 6t^2 + 3t^3 (t <= 1), (2-t)^3
+    (1 < t < 2), 0 (t >= 2). Valid inside and outside the domain.
+    """
+    def beta(t):
+        return np.where(t <= 1.0, 4.0 - 6.0 * t**2 + 3.0 * t**3,
+                        np.where(t < 2.0, (2.0 - t) ** 3, 0.0))
+
+    ndim = len(a)
+    u = (np.asarray(x) - np.asarray(a)) / np.asarray(h)          # shape: (N,)
+    k = np.clip(np.floor(u).astype(int), 0, np.asarray(n) - 1)  # shape: (N,)
+    w = [beta(np.abs(u[d] - k[d] + 1.0 - np.arange(4))) for d in range(ndim)]
+    block = np.asarray(c)[tuple(slice(k[d], k[d] + 4) for d in range(ndim))]
+    for d in range(ndim):
+        block = np.tensordot(w[d], block, axes=([0], [0]))
+    return float(block)
+
+
+class TestBranchFreeBasis:
+    """The basis is selected with jnp.where, not lax.cond (NUTS hot-path speed)."""
+
+    def test_no_cond_in_jaxpr(self):
+        a, b, n, y, _ = make_nd_data(3, 5)
+        c = compute_coefs(3, jnp.array(y))
+        s = make_interpolant(a, b, n, c)
+        jaxpr = jax.make_jaxpr(jax.value_and_grad(s))(jnp.array([0.4, 1.1, 2.3]))
+        prims = {eqn.primitive.name for eqn in jaxpr.jaxpr.eqns}
+        assert "cond" not in prims
+        assert "cond" not in str(jaxpr)
+
+    @pytest.mark.parametrize("dims", [1, 2, 3])
+    def test_inside_and_outside_domain_match_reference(self, dims):
+        """Values agree with the reference also outside [a, b], where the
+        basis support cut-off makes the extrapolation decay to zero."""
+        nint = 6
+        a, b, n, y, _ = make_nd_data(dims, nint)
+        c = compute_coefs(dims, jnp.array(y))
+        s = jax.jit(make_interpolant(a, b, n, c))
+        h = [(b[d] - a[d]) / n[d] for d in range(dims)]
+        rng = np.random.default_rng(dims)
+        # up to 4 cells outside on either side, plus exact cell boundaries
+        u = np.concatenate([rng.uniform(-4.0, nint + 4.0, (60, dims)),
+                            rng.integers(-4, nint + 5, (20, dims)).astype(float)])
+        for ui in u:
+            x = np.asarray(a) + ui * np.asarray(h)
+            npt.assert_allclose(float(s(jnp.asarray(x))),
+                                _cardinal_reference(c, a, h, n, x),
+                                rtol=1e-10, atol=1e-12)
+
+    def test_grad_outside_domain_finite(self):
+        a, b, n, y, _ = make_nd_data(2, 6)
+        c = compute_coefs(2, jnp.array(y))
+        g = jax.grad(make_interpolant(a, b, n, c))
+        for x in ([-0.3, 1.0], [np.pi + 0.2, 2.0], [-2.0, np.pi + 2.0]):
+            assert np.all(np.isfinite(np.asarray(g(jnp.array(x)))))

@@ -22,17 +22,23 @@ def _basis_fn(t: jnp.ndarray) -> jnp.ndarray:
     For 1 < |t| < 2: (2 - |t|)^3
     For |t| >= 2: 0
 
+    Both polynomial pieces are evaluated and selected with `jnp.where`
+    instead of `lax.cond`. An unbatched `lax.cond` compiles to a real
+    conditional, which blocks XLA fusion; this made a single-point
+    value_and_grad several times slower inside a NUTS loop. Both pieces
+    are finite polynomials, so evaluating the unselected one is harmless
+    for values and gradients.
+
     Args:
         t: Absolute normalized distance.
 
     Returns:
         Basis function value.
     """
-    return lax.cond(
+    return jnp.where(
         t <= 1.0,
-        lambda t: 4.0 - 6.0 * t**2 + 3.0 * t**3,
-        lambda t: (2.0 - t) ** 3,
-        t,
+        4.0 - 6.0 * t**2 + 3.0 * t**3,
+        (2.0 - t) ** 3,
     ) * jnp.heaviside(2.0 - t, 1.0)
 
 
